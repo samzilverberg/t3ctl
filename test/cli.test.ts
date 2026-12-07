@@ -139,8 +139,70 @@ test("cli: threads new launches via orchestration.launchThread with a root works
   assert.equal(l.title, "Hello");
   assert.deepEqual(l.workspaceStrategy, { type: "root" });
   assert.deepEqual((l.initialMessage as { text: string }).text, "Do the thing");
-  assert.deepEqual(l.modelSelection, { instanceId: "claudeAgent", model: "claude-opus-4-8", options: [{ id: "effort", value: "high" }] });
+  // `opus` is the server's alias now (t3ctl 0.9 dropped its own pin to 4.8).
+  assert.deepEqual(l.modelSelection, { instanceId: "claudeAgent", model: "claude-opus-5-5", options: [{ id: "effort", value: "high" }] });
   assert.equal(l.runtimeMode, "auto");
+});
+
+const codexSlug = (JSON.parse(readFileSync(new URL("./fixtures/providers.json", import.meta.url), "utf8")) as Array<{ instanceId: string; models: Array<{ slug: string; isLegacy?: boolean }> }>)
+  .find((p) => p.instanceId === "codex")!.models.find((m) => !m.isLegacy)!.slug;
+
+test("cli: -e maps to Codex reasoningEffort; --option reaches any descriptor; batch items carry options", async () => {
+  const cx = await runCli(fake.origin, ["threads", "new", "-p", "dev", "-m", `codex/${codexSlug}`, "-e", "low", "-O", "serviceTier=priority", "Codex task"]);
+  assert.equal(cx.code, 0, cx.stderr);
+  assert.deepEqual(fake.launches[0].modelSelection, { instanceId: "codex", model: codexSlug, options: [{ id: "reasoningEffort", value: "low" }, { id: "serviceTier", value: "priority" }] });
+  const op = await runCli(fake.origin, ["threads", "new", "-p", "dev", "-m", "opus", "--option", "ultracode=true", "--option", "effort=max", "Claude task"]);
+  assert.equal(op.code, 0, op.stderr);
+  assert.deepEqual(fake.launches[1].modelSelection, { instanceId: "claudeAgent", model: "claude-opus-5-5", options: [{ id: "ultracode", value: true }, { id: "effort", value: "max" }] });
+  const batch = JSON.stringify([{ prompt: "one", options: { reasoningEffort: "high" } }, { prompt: "two" }]);
+  const b = await runCli(fake.origin, ["threads", "new", "-p", "dev", "-m", `codex/${codexSlug}`, "-e", "low", "--batch", "-"], batch);
+  assert.equal(b.code, 0, b.stderr);
+  assert.deepEqual(fake.launches.slice(2).map((l) => (l.modelSelection as { options: unknown }).options), [[{ id: "reasoningEffort", value: "high" }], [{ id: "reasoningEffort", value: "low" }]]);
+});
+
+test("cli: bad --option values are invalid_option, conflicts are refused, nothing is created", async () => {
+  const cases: string[][] = [
+    ["-m", "opus", "-e", "low", "--option", "effort=high"],
+    ["-m", "opus", "--option", "nosuch=1"],
+    ["-m", "opus", "--option", "ultracode=maybe"],
+    ["-m", "opus", "--option", "noequals"],
+    ["-m", "opus", "--fast", "--option", "fastMode=false"],
+    ["-m", `codex/${codexSlug}`, "-e", "ultrathink"],
+  ];
+  for (const flags of cases) {
+    const r = await runCli(fake.origin, ["threads", "new", "-p", "dev", ...flags, "task"]);
+    assert.equal(r.code, 1, `${flags.join(" ")}: ${r.stderr}`);
+    assert.equal(errorOf(r).code, "invalid_option", flags.join(" "));
+  }
+  const batch = JSON.stringify([{ prompt: "one", options: { nosuch: "x" } }, { prompt: "two" }]);
+  const b = await runCli(fake.origin, ["threads", "new", "-p", "dev", "-m", "opus", "--batch", "-"], batch);
+  assert.equal(b.code, 1, b.stderr);
+  assert.equal(errorOf(b).code, "invalid_option");
+  assert.match(errorOf(b).message, /--batch\[0\]/);
+  assert.equal(fake.launches.length, 0);
+});
+
+test("cli: threads send --option re-applies the thread's model with its options kept", async () => {
+  const t = fake.seed("Opt send", "hi", 5, { modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5", options: [{ id: "effort", value: "high" }] } });
+  const r = await runCli(fake.origin, ["threads", "send", t.id, "-O", "fastMode=true", "again"]);
+  assert.equal(r.code, 0, r.stderr);
+  const cmd = fake.commands.find((c) => c.type === "message.dispatch") as { modelSelection?: unknown };
+  assert.deepEqual(cmd.modelSelection, { instanceId: "claudeAgent", model: "claude-opus-5-5", options: [{ id: "effort", value: "high" }, { id: "fastMode", value: true }] });
+  const bad = await runCli(fake.origin, ["threads", "send", t.id, "-e", "low", "-O", "effort=max", "again"]);
+  assert.equal(errorOf(bad).code, "invalid_option");
+});
+
+test("cli: schedule add/update take --option; update keeps the task's other options", async () => {
+  const add = await runCli(fake.origin, ["schedule", "add", "--every", "1h", "-p", "dev", "-m", "opus", "-e", "low", "-O", "fastMode=on", "-t", "Opt", "Do it"]);
+  assert.equal(add.code, 0, add.stderr);
+  const task = JSON.parse(add.stdout);
+  assert.deepEqual(task.modelSelection, { instanceId: "claudeAgent", model: "claude-opus-5-5", options: [{ id: "effort", value: "low" }, { id: "fastMode", value: true }] });
+  const upd = await runCli(fake.origin, ["schedule", "update", task.id, "-O", "ultracode=true"]);
+  assert.equal(upd.code, 0, upd.stderr);
+  assert.deepEqual(JSON.parse(upd.stdout).modelSelection.options, [{ id: "effort", value: "low" }, { id: "fastMode", value: true }, { id: "ultracode", value: true }]);
+  const bad = await runCli(fake.origin, ["schedule", "update", task.id, "-e", "high", "-O", "effort=low"]);
+  assert.equal(bad.code, 1);
+  assert.equal(errorOf(bad).code, "invalid_option");
 });
 
 test("cli: threads send is message.dispatch; refused on a running thread unless --queue / --steer", async () => {

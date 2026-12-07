@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, renameSync } from "node:fs";
 import { connect, withAuthRetry, type Ctx, type GlobalOpts } from "../context.js";
 import { api, rpc, rpcFirst, type Client, type ShellProject, type ShellThread } from "../http.js";
-import { fetchConfig, type ModelSelection, type ServerConfig } from "../models.js";
+import { effortOf, fetchConfig, fetchProviders, hasModelFlags, parseOptionArgs, reselectModel, type ModelSelection, type ServerConfig } from "../models.js";
+import { collectOption, OPTION_HELP } from "../args.js";
 import { ago, emit, pickFormat, renderTable, short } from "../output.js";
 import { applyDefaults, envModeOf, matchProject, matchThread, resolveNewModel, resolveTurnModel, INTERACTION_MODES, RUNTIME_MODES, type InteractionMode, type RuntimeMode } from "../ops.js";
 import { uuid } from "../ids.js";
@@ -31,7 +32,8 @@ export function registerSchedule(program: Command) {
 
   const targetFlags = (c: Command) => c
     .option("-m, --model <ref>", "model slug or alias (default: project default → server default)")
-    .option("-e, --effort <level>", "reasoning effort")
+    .option("-e, --effort <level>", "reasoning effort (Claude effort / Codex reasoningEffort, validated per model)")
+    .option("-O, --option <id=value>", OPTION_HELP, collectOption, [])
     .option("-t, --title <title>", "task title (default: first line of the prompt)")
     .option("--runtime-mode <mode>", RUNTIME_MODES.join("|"))
     .option("--interaction-mode <mode>", INTERACTION_MODES.join("|"))
@@ -110,12 +112,9 @@ export function registerSchedule(program: Command) {
       const schedule = scheduleFromFlags(o) ?? existing.schedule;
       assertScheduleSupported(ctx, schedule);
       let modelSelection: ModelSelection = existing.modelSelection;
-      if (o.model || o.effort) {
-        const shell = await withAuthRetry(ctx, g, api.shell);
-        const project = shell.projects.find((p) => p.id === existing.projectId);
-        if (!project) throw new CliError("project_not_found", `task's project ${existing.projectId} no longer exists`, { ref: existing.projectId });
-        modelSelection = (await resolveNewModel(ctx, project, { model: o.model ?? `${existing.modelSelection.instanceId}/${existing.modelSelection.model}`, effort: o.effort })).modelSelection;
-      }
+      const flags = { model: o.model, effort: o.effort, options: parseOptionArgs(o.option) };
+      // Same model → the task's other options (fastMode, serviceTier, …) are kept; only the flags change.
+      if (hasModelFlags(flags)) modelSelection = reselectModel(await fetchProviders(ctx.server, ctx.client.token), existing.modelSelection, flags);
       const d = applyDefaults({ runtimeMode: (o.runtimeMode ?? existing.runtimeMode) as RuntimeMode, interactionMode: (o.interactionMode ?? existing.interactionMode) as InteractionMode });
       const input = {
         id: existing.id, requireExisting: true, commandId: uuid(),
@@ -260,7 +259,7 @@ function sameTarget(t: ScheduledTask, target: { projectId: string; threadId: str
   return target.threadId ? t.threadId === target.threadId : (!t.threadId && t.projectId === target.projectId);
 }
 
-interface TargetOpts { project?: string; thread?: string; model?: string; effort?: string; env?: string; base?: string; branch?: string; runtimeMode?: RuntimeMode; interactionMode?: InteractionMode }
+interface TargetOpts { project?: string; thread?: string; model?: string; effort?: string; option?: string[]; env?: string; base?: string; branch?: string; runtimeMode?: RuntimeMode; interactionMode?: InteractionMode }
 interface ScheduleOpts { every?: string; at?: string; days?: string; cron?: string; webhook?: boolean; once?: string }
 type AddOpts = TargetOpts & ScheduleOpts & { title?: string; disabled: boolean };
 type UpdateOpts = Omit<TargetOpts, "project" | "thread"> & ScheduleOpts & { title?: string };
@@ -277,7 +276,7 @@ function scheduleFromFlags(o: ScheduleOpts): Schedule | undefined {
   return undefined;
 }
 
-const effort = (ms: { options?: Array<{ id: string; value: unknown }> }) => { const v = ms.options?.find((x) => x.id === "effort")?.value; return typeof v === "string" ? v : undefined; };
+const effort = effortOf;
 
 function gitBranch(cwd: string): string | undefined {
   try { const b = execFileSync("git", ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); return b && b !== "HEAD" ? b : undefined; } catch { return undefined; }
@@ -285,18 +284,18 @@ function gitBranch(cwd: string): string | undefined {
 
 /** Project / thread / model / modes / workspace strategy for an upsert, validated against the live catalog. */
 async function resolveTarget(ctx: Ctx, shell: { projects: ShellProject[]; threads: ShellThread[]; archivedThreads?: ShellThread[] }, config: ServerConfig, o: TargetOpts): Promise<{ projectId: string; threadId: string | null; workspaceStrategy: Record<string, unknown>; modelSelection: ModelSelection; runtimeMode: RuntimeMode; interactionMode: InteractionMode }> {
-  const d = applyDefaults({ model: o.model, effort: o.effort, env: o.env, runtimeMode: o.runtimeMode, interactionMode: o.interactionMode });
+  const d = applyDefaults({ model: o.model, effort: o.effort, options: parseOptionArgs(o.option), env: o.env, runtimeMode: o.runtimeMode, interactionMode: o.interactionMode });
   if (o.thread) {
     const t = matchThread([...shell.threads, ...(shell.archivedThreads ?? [])], o.thread);
     if (t.archivedAt) throw new CliError("thread_archived", `thread ${short(t.id)} is archived`, { threadId: t.id });
     const project = shell.projects.find((p) => p.id === t.projectId);
     if (!project) throw new CliError("project_not_found", `thread ${short(t.id)} belongs to an unknown project`, { ref: t.projectId });
     // A bound run follows the thread's current provider; the stored selection only matters for new threads.
-    const modelSelection = (await resolveTurnModel(ctx, t, { model: d.model, effort: d.effort })) ?? (t.modelSelection as ModelSelection | undefined) ?? (await resolveNewModel(ctx, project, { effort: d.effort }, config)).modelSelection;
+    const modelSelection = (await resolveTurnModel(ctx, t, { model: d.model, effort: d.effort, options: d.options })) ?? (t.modelSelection as ModelSelection | undefined) ?? (await resolveNewModel(ctx, project, { effort: d.effort, options: d.options }, config)).modelSelection;
     return { projectId: project.id, threadId: t.id, workspaceStrategy: { type: "root" }, modelSelection, runtimeMode: (o.runtimeMode ?? (t.runtimeMode as RuntimeMode | undefined) ?? d.runtimeMode), interactionMode: (o.interactionMode ?? (t.interactionMode as InteractionMode | undefined) ?? d.interactionMode) };
   }
   const project = matchProject(shell.projects, o.project ?? "");
-  const { modelSelection, settings } = await resolveNewModel(ctx, project, { model: d.model, effort: d.effort }, config);
+  const { modelSelection, settings } = await resolveNewModel(ctx, project, { model: d.model, effort: d.effort, options: d.options }, config);
   const envMode = envModeOf(d.env, settings, project.defaultThreadEnvMode);
   const branch = gitBranch(project.workspaceRoot);
   const baseRef = o.base ?? branch;

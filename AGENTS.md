@@ -81,7 +81,9 @@ to a real server, and `runCli` sets `T3CTL_NO_LAUNCHD=1` so no test can touch th
 
 When the server changes shape, re-record: find (or create, with `--runtime-mode approval-required`) a thread
 blocked on an approval or question, then `pnpm record-fixtures <thatThreadRef>`, and check the diff for anything
-personal before committing (the recorder replaces titles, paths, prompts and message text). Add a test whenever a
+personal before committing (the recorder replaces titles, paths, prompts and message text). The recorder rewrites all three files; keep only the ones your change needs (`git checkout` the rest): the
+committed shell/projection fixtures cover statuses (needs-input, a pending question) a fresh recording often lacks.
+`providers.json` must keep an enabled Codex instance (the `reasoningEffort` / `-O` tests use it). Add a test whenever a
 live bug is fixed in one of the pure modules.
 
 `test/fake-server.ts` is an in-process stand-in (HTTP + Effect-RPC over `ws`) for the endpoints the commands

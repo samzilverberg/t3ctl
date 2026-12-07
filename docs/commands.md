@@ -7,9 +7,9 @@ Every command prints JSON when stdout is not a TTY or `T3CTL_AGENT=1`, a table o
 t3ctl env                                  # which server we target (no auth); JSON adds isDesktopBackend, degraded, supported
 t3ctl servers                              # every running T3 server on 127.0.0.1:3773-3780 (unsupported ones marked)
 t3ctl auth pair [--operate] | status | forget
-t3ctl models [-a] [--no-legacy]            # models per provider + allowed effort / context-window values
+t3ctl models [-a] [--no-legacy]            # models per provider: aliases (server / config), effort values, other option ids
 t3ctl projects [list [-a]|show <ref>]                        # pinned first; archived only with -a
-t3ctl projects add <path> [-t title] [-m model] [-e effort] [--create-dir]
+t3ctl projects add <path> [-t title] [-m model [-e effort] [-O id=value …]] [--create-dir]
 t3ctl projects remove <ref> [--force]
 
 t3ctl threads [list] [-p project] [-s status] [-a] [-n N] [--subagents]   # hides subagent children + side chats, like the app
@@ -18,13 +18,13 @@ t3ctl threads show <ref> [-n messages]
 t3ctl threads search <query>
 t3ctl threads watch <ref> [--timeout s]                      # raw NDJSON event stream
 t3ctl threads wait <ref> [--timeout s] [--require-run]       # exit 0 idle · 2 needs-human · 3 error · 4 timeout
-t3ctl threads new  -p <project> [-m model] [-e effort] [--context-window 1m] [--fast]
+t3ctl threads new  -p <project> [-m model] [-e effort] [--context-window 1m] [--fast] [-O id=value …]
                    [-t title] [--env worktree|local] [--base br] [--branch br]
                    [--runtime-mode …] [--interaction-mode default|plan]
                    [--wait] "<prompt>" | -                   # - reads the prompt from stdin
 t3ctl threads new -p <project> [shared flags] --batch <file|->   # 2-5 related threads in one call
 t3ctl threads new … --draft [--snooze <when>]                # create without starting a turn
-t3ctl threads send <ref> [-m model] [-e effort] [--queue|--steer] [--fresh] [--wait] "<prompt>"
+t3ctl threads send <ref> [-m model] [-e effort] [-O id=value …] [--queue|--steer] [--fresh] [--wait] "<prompt>"
 t3ctl threads pending <ref>                                  # open approval / user-input requests, incl. delegated children
 t3ctl threads approve <ref> [-d accept|acceptForSession|acceptAlways|decline|cancel] [-r requestId] [--feedback <text>]
 t3ctl threads respond <ref> --answer <questionId>=<answer> … | --json '{…}'
@@ -34,7 +34,7 @@ t3ctl threads interrupt <ref> [--keep-tasks | --force]      # also stops delegat
 t3ctl threads archive|unarchive <ref>
 
 t3ctl schedule add (--every <dur> | --at HH:MM [--days spec] | --cron <expr> | --webhook | --once <when>)
-                   -p <project> | --thread <ref> [-m model] [-e effort] [-t title] [--env …] [--disabled] "<prompt>"
+                   -p <project> | --thread <ref> [-m model] [-e effort] [-O id=value …] [-t title] [--env …] [--disabled] "<prompt>"
 t3ctl schedule [list] [-p project] | show <ref> | update <ref> [flags] [prompt] | enable|disable <ref> | run <ref> | remove <ref>
 t3ctl schedule migrate [--apply] [--from <file>]             # older t3ctl job files (≤0.4, 0.6) → T3 Code tasks
 ```
@@ -104,8 +104,10 @@ shows child approvals in the parent; `threads pending/approve/respond <parent>` 
 ## Thread creation defaults
 
 - **Model**: `--model` → config `defaults.model` → project `defaultModelSelection` → server `textGenerationModelSelection`.
-  `--effort` / `--context-window` / `--fast` are validated against the model's option descriptors from
-  `server.getConfig` (`t3ctl models` prints them; `*` marks defaults).
+  `--effort` / `--context-window` / `--fast` / `-O id=value` are validated against the model's option descriptors
+  from `server.getConfig` (`t3ctl models` prints them; `*` marks defaults). `-e` sets `effort` on Claude and
+  `reasoningEffort` on Codex; `-O` (`--option`, repeatable) reaches any option by raw id (`-O serviceTier=priority`,
+  `-O ultracode=true`); two flags setting the same option are refused. See [models.md](models.md).
 - **Env**: `--env` → project `defaultThreadEnvMode` → server `defaultThreadEnvMode` → `worktree`. Worktree mode
   needs the project root to be a git checkout; base = `--base` or the checkout's current branch; worktree branch =
   `--branch` or `t3code/<hex>`; `newWorktreesStartFromOrigin` is honoured. The server prepares the worktree and
@@ -163,12 +165,14 @@ JSON
 ```
 
 `--batch <file>` (`-` = stdin) takes a JSON array of prompt strings or objects with `prompt` plus optional `title`,
-`model`, `effort`, `branch`. Every other flag (`-p`, `-m`, `-e`, `--env`, `--runtime-mode`, `--draft`, `--snooze`,
+`model`, `effort`, `options` (object of option id → string/boolean, e.g. `{"reasoningEffort": "low", "fastMode": true}`),
+`branch`. An item's options replace shared `-O` ones of the same id, and an item's effort (as `effort` or as an
+effort option) replaces the shared one. Every other flag (`-p`, `-m`, `-e`, `--env`, `--runtime-mode`, `--draft`, `--snooze`,
 …) applies to all items. Not allowed with a prompt argument, `--stdin`, `-t`, `--branch` or `--wait` (wait per id
 with `threads wait`). 2 to 5 items: a single thread is a plain `threads new`, so a one-item batch cannot be used to
 skip the duplicate check. The check against recent threads is skipped (the items are meant to be related), but
 items that repeat each other verbatim are rejected, and the rate limit still counts the whole batch. Every item's
-model and effort are validated before anything is created. Threads are then created in order; if one fails, the
+model, effort and options are validated before anything is created. Threads are then created in order; if one fails, the
 error is `batch_partial` (exit 1) with `created` (summaries so far), `failedIndex` and `cause`. Output: an array of
 the usual `threads new` summaries.
 

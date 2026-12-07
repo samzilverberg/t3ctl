@@ -23,7 +23,7 @@ report the message to the user and stop.
 |---|---|
 | Server / version | `t3ctl env` (require `"supported": true` and `"degraded": false`; on `degraded` you are on the boot-service and the UI will not update live — stop or retry; `t3ctl servers` lists all) |
 | Projects | `t3ctl projects` → `[{id,title,workspaceRoot,threadCount}]` |
-| Models + allowed efforts | `t3ctl models` → `[{instanceId,model,aliases,effort:"low|medium|high*|…"}]` |
+| Models + allowed efforts | `t3ctl models` → `[{instanceId,model,aliases,effortOption,effort:"low|medium|high*|…",options:{id:values}}]` |
 | Active threads | `t3ctl threads` → `[{id,title,status,projectTitle,branch,worktreePath,modelSelection,updatedAt}]` |
 | Filter | `t3ctl threads -p mono -s running`; `-a` includes archived |
 | Thread + last N messages | `t3ctl threads show <ref> -n 4` → `{status, thread, latestRun, pendingRequests, messages:[{role,text,createdAt}]}` |
@@ -63,9 +63,12 @@ Errors: any failure exits non-zero and prints `{"error":{"code","message",…}}`
 ## Choosing project, model, effort
 
 - Project: match the task's repo (`t3ctl projects` → `workspaceRoot`). Never guess; ask if no project matches.
-- Model refs: t3ctl aliases `opus` = Opus 4.8, `fable` = Fable 5.1, `sonnet` = Sonnet 4.6 (these differ from the
-  server's own aliases). Specific versions work fuzzily: `"opus 5"`, `"fable 5.0"`, `"sonnet 5"`, `haiku`.
-  `t3ctl models -a` lists everything.
+- Model refs: `opus`, `sonnet`, `fable`, `haiku` are the server's own aliases, so they mean the same as in the app
+  (the current generation; `t3ctl models` shows where each points). Config `modelAliases` override them. Older
+  versions by name: `opus-4.8`, `"fable 5.1"`, `"sonnet 4.6"`. Codex: `codex/<model>` (see `t3ctl models`).
+- Effort: `-e` works for Claude (`effort`) and Codex (`reasoningEffort`). Other model options by raw id:
+  `-O serviceTier=priority`, `-O ultracode=true` (repeatable; on `threads new|send`, `schedule add|update`, batch
+  items as `"options": {"id": value}`). Don't combine `-e` with `-O effort=…`.
 - Model/effort policy unless the task note says otherwise (`t3-model:` / `t3-effort:` frontmatter):
   chores, formatting, docs → `sonnet -e low`; code changes with tests → `opus -e high`;
   research, design, ambiguous scope → `fable -e xhigh`.

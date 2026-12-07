@@ -27,6 +27,7 @@ t3ctl threads                                      # what is running / idle / wa
 t3ctl threads show <ref> -n 1                      # latest exchange
 t3ctl threads new -p myrepo -m opus -e high "Fix the flaky login test"   # refuses near-duplicates
 t3ctl threads new -p myrepo --batch tasks.json     # 2-5 threads in one call
+t3ctl threads new -p myrepo -m codex/<model> -e low -O serviceTier=priority "…"   # -e works for Codex; -O any model option
 t3ctl threads wait <ref>                           # exit 0 idle · 2 needs you · 3 error · 4 timeout
 t3ctl threads pending <ref> && t3ctl threads approve <ref>
 t3ctl threads send <ref> "Also add a regression test"
@@ -57,6 +58,6 @@ pnpm test           # unit tests against recorded fixtures (test/fixtures)
 pnpm build          # required after changes: the global link runs dist/
 ```
 
-Status: v0.8.0, verified against T3 Code 0.1.9 (2026-11-12). Minimum supported T3 Code: **0.1.0**
+Status: v0.9.0, verified against T3 Code 0.1.14 (2026-12-07). Minimum supported T3 Code: **0.1.0**
 (orchestration protocol 2, checked on every connect). The protocol is internal to T3 Code; expect to re-check
 after app updates. MIT.

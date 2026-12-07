@@ -24,19 +24,16 @@ export interface Config {
   defaults?: { runtimeMode?: string; interactionMode?: string; model?: string; effort?: string; env?: string };
   /** `threads new` duplicate / rate-limit guard thresholds (see src/guard.ts for defaults). */
   guard?: { windowSec?: number; similarity?: number; rateMax?: number; rateWindowSec?: number };
-  /** User model aliases (alias → slug or server alias). Merged over BUILTIN_MODEL_ALIASES. */
+  /** User model aliases (alias → slug or server alias). Take priority over the server's own aliases. */
   modelAliases?: Record<string, string>;
 }
 
-/** Our own short names. The server's own `opus`/`sonnet` aliases point at the 5.x line; these pin the previous generation. */
-export const BUILTIN_MODEL_ALIASES: Record<string, string> = {
-  opus: "claude-opus-4-8",
-  fable: "claude-fable-5-1",
-  sonnet: "claude-sonnet-4-6",
-};
-
+/**
+ * Your own model aliases from config.json. They win over the server's aliases (the catalog's `opus`, `sonnet`, …).
+ * t3ctl has no built-in aliases since 0.9.0: the server's always name the current generation.
+ */
 export function modelAliases(): Record<string, string> {
-  return { ...BUILTIN_MODEL_ALIASES, ...(readConfig().modelAliases ?? {}) };
+  return readConfig().modelAliases ?? {};
 }
 
 export function readConfig(): Config {

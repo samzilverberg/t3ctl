@@ -6,7 +6,8 @@ import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { withAuthRetry, type Ctx, type GlobalOpts } from "./context.js";
 import { api, dispatch, launchThread, type ShellProject, type ShellThread } from "./http.js";
-import { buildModelSelection, fetchConfig, fetchProviders, resolveModel, type ModelSelection, type ServerConfig } from "./models.js";
+import { buildModelSelection, EFFORT_OPTION_IDS, fetchConfig, fetchProviders, hasModelFlags, optionsFromObject, reselectModel, resolveModel, type ModelSelection, type OptionAssignment, type ServerConfig } from "./models.js";
+export { effortOf } from "./models.js";
 import { tempBranchName, uuid } from "./ids.js";
 import { readConfig } from "./config.js";
 import { parseWhen } from "./time.js";
@@ -28,6 +29,8 @@ export interface NewThreadOpts {
   effort?: string;
   contextWindow?: string;
   fast?: boolean;
+  /** `--option id=value` (raw descriptor ids, validated per model). */
+  options?: OptionAssignment[];
   title?: string;
   env?: string;
   base?: string;
@@ -76,13 +79,18 @@ function gitCurrentBranch(cwd: string): string | undefined {
 }
 
 /** Apply config `defaults` and validate modes. Exported so callers can validate early (scheduler `add`). */
-export function applyDefaults<T extends Pick<NewThreadOpts, "runtimeMode" | "interactionMode" | "model" | "effort" | "env">>(o: T): T & { runtimeMode: RuntimeMode; interactionMode: InteractionMode } {
+export function applyDefaults<T extends Pick<NewThreadOpts, "runtimeMode" | "interactionMode" | "model" | "effort" | "env" | "options">>(o: T): T & { runtimeMode: RuntimeMode; interactionMode: InteractionMode } {
   const d = readConfig().defaults ?? {};
   const runtimeMode = o.runtimeMode ?? (d.runtimeMode as RuntimeMode | undefined) ?? "auto";
   const interactionMode = o.interactionMode ?? (d.interactionMode as InteractionMode | undefined) ?? "default";
   if (!RUNTIME_MODES.includes(runtimeMode)) throw new CliError("invalid_option", `invalid --runtime-mode. Allowed: ${RUNTIME_MODES.join(", ")}`, { option: "runtimeMode", allowed: RUNTIME_MODES });
   if (!INTERACTION_MODES.includes(interactionMode)) throw new CliError("invalid_option", `invalid --interaction-mode. Allowed: ${INTERACTION_MODES.join(", ")}`, { option: "interactionMode", allowed: INTERACTION_MODES });
-  return { ...o, runtimeMode, interactionMode, model: o.model ?? d.model, effort: o.effort ?? d.effort, env: o.env ?? d.env };
+  return { ...o, runtimeMode, interactionMode, model: o.model ?? d.model, effort: o.effort ?? (hasEffortOption(o.options) ? undefined : d.effort), env: o.env ?? d.env };
+}
+
+/** An explicit `--option effort=…` / `reasoningEffort=…` replaces the config default effort instead of clashing with it. */
+function hasEffortOption(options: OptionAssignment[] | undefined): boolean {
+  return (options ?? []).some((o) => EFFORT_OPTION_IDS.includes(o.id));
 }
 
 /** `--env` value → worktree|local (default: project override, else server setting, else worktree). */
@@ -93,23 +101,16 @@ export function envModeOf(env: string | undefined, settings: Record<string, unkn
 }
 
 /** Resolve the model selection for a new thread: explicit flags → project default → server default. */
-export async function resolveNewModel(ctx: Ctx, project: ShellProject, o: Pick<NewThreadOpts, "model" | "effort" | "contextWindow" | "fast">, config?: ServerConfig): Promise<{ modelSelection: ModelSelection; settings: Record<string, unknown> }> {
+export async function resolveNewModel(ctx: Ctx, project: ShellProject, o: Pick<NewThreadOpts, "model" | "effort" | "contextWindow" | "fast" | "options">, config?: ServerConfig): Promise<{ modelSelection: ModelSelection; settings: Record<string, unknown> }> {
   const { providers, settings } = config ?? await fetchConfig(ctx.server, ctx.client.token);
   const fallback = (project.defaultModelSelection as ModelSelection | undefined) ?? (settings.textGenerationModelSelection as ModelSelection | undefined);
-  if (o.model || o.effort || o.contextWindow || o.fast !== undefined) {
+  if (hasModelFlags(o)) {
     const ref = o.model ?? (fallback ? `${fallback.instanceId}/${fallback.model}` : undefined);
     if (!ref) throw new Error("no model given and no default model found; pass --model");
     const resolved = resolveModel(providers, ref);
-    // Start from fallback options when user only overrides some knobs on the same model.
-    const base = fallback && fallback.model === resolved.model.slug ? Object.fromEntries((fallback.options ?? []).map((x) => [x.id, x.value])) : {};
-    return {
-      settings,
-      modelSelection: buildModelSelection(resolved, {
-        effort: o.effort ?? (typeof base.effort === "string" ? base.effort : undefined),
-        contextWindow: o.contextWindow ?? (typeof base.contextWindow === "string" ? base.contextWindow : undefined),
-        fast: o.fast ?? (typeof base.fastMode === "boolean" ? base.fastMode : undefined),
-      }),
-    };
+    // Start from the fallback's options when the user only overrides some knobs on the same model.
+    const base = fallback && fallback.model === resolved.model.slug ? fallback.options ?? [] : [];
+    return { settings, modelSelection: buildModelSelection(resolved, o, base) };
   }
   if (fallback) return { modelSelection: fallback, settings };
   throw new Error("no default model configured; pass --model");
@@ -169,14 +170,15 @@ export async function createThread(ctx: Ctx, g: GlobalOpts, input: NewThreadOpts
 }
 
 /** One entry of `threads new --batch`; everything else comes from the shared flags. */
-export interface BatchItem { text: string; title?: string; model?: string; effort?: string; branch?: string }
-const BATCH_KEYS = ["prompt", "title", "model", "effort", "branch"] as const;
+export interface BatchItem { text: string; title?: string; model?: string; effort?: string; options?: OptionAssignment[]; branch?: string }
+const BATCH_KEYS = ["prompt", "title", "model", "effort", "options", "branch"] as const;
+const BATCH_STRING_KEYS = ["prompt", "title", "model", "effort", "branch"] as const;
 
-/** Parse `--batch` input: a JSON array of prompt strings or `{prompt, title?, model?, effort?, branch?}` objects. */
+/** Parse `--batch` input: a JSON array of prompt strings or `{prompt, title?, model?, effort?, options?, branch?}` objects. */
 export function parseBatch(raw: string): BatchItem[] {
   let v: unknown;
   try { v = JSON.parse(raw); } catch (e) { throw new Error(`--batch: invalid JSON (${(e as Error).message})`); }
-  if (!Array.isArray(v)) throw new Error("--batch: expected a JSON array of prompt strings or {prompt, title?, model?, effort?, branch?} objects");
+  if (!Array.isArray(v)) throw new Error("--batch: expected a JSON array of prompt strings or {prompt, title?, model?, effort?, options?, branch?} objects");
   checkBatchSize(v.length);
   return v.map((x, i): BatchItem => {
     if (typeof x === "string") return { text: x };
@@ -184,10 +186,15 @@ export function parseBatch(raw: string): BatchItem[] {
     const o = x as Record<string, unknown>;
     const unknown = Object.keys(o).filter((k) => !(BATCH_KEYS as readonly string[]).includes(k));
     if (unknown.length) throw new Error(`--batch[${i}]: unknown key(s) ${unknown.join(", ")}. Allowed: ${BATCH_KEYS.join(", ")}`);
-    const bad = BATCH_KEYS.filter((k) => o[k] !== undefined && typeof o[k] !== "string");
+    const bad = BATCH_STRING_KEYS.filter((k) => o[k] !== undefined && typeof o[k] !== "string");
     if (bad.length) throw new Error(`--batch[${i}]: ${bad.join(", ")} must be string(s)`);
     const { prompt, title, model, effort, branch } = o as Record<string, string | undefined>;
-    return { text: prompt ?? "", title, model, effort, branch };
+    let options: OptionAssignment[] | undefined;
+    if (o.options !== undefined) {
+      if (!o.options || typeof o.options !== "object" || Array.isArray(o.options)) throw new Error(`--batch[${i}]: options must be an object of id → value, e.g. {"reasoningEffort": "low"}`);
+      try { options = optionsFromObject(o.options as Record<string, unknown>); } catch (e) { throw new Error(`--batch[${i}]: ${(e as Error).message}`); }
+    }
+    return { text: prompt ?? "", title, model, effort, ...(options ? { options } : {}), branch };
   });
 }
 
@@ -219,7 +226,7 @@ export async function createThreads(ctx: Ctx, g: GlobalOpts, base: Omit<NewThrea
   const project = matchProject(shell.projects, base.project);
   checkRate(shell.threads, project.id, project.title, items.length, new Date(), guardConfig());
   const config = await fetchConfig(ctx.server, ctx.client.token);
-  const inputs = items.map((it): NewThreadOpts => ({ ...base, text: it.text, title: it.title, branch: it.branch, model: it.model ?? base.model, effort: it.effort ?? base.effort }));
+  const inputs = items.map((it): NewThreadOpts => ({ ...base, text: it.text, title: it.title, branch: it.branch, model: it.model ?? base.model, ...mergeItemOptions(base, it) }));
   for (const [i, input] of inputs.entries()) {
     try { await resolveNewModel(ctx, project, applyDefaults(input), config); } catch (e) {
       if (e instanceof CliError) throw new CliError(e.code, `--batch[${i}]: ${e.message}`, { ...e.details, index: i });
@@ -239,19 +246,30 @@ export async function createThreads(ctx: Ctx, g: GlobalOpts, base: Omit<NewThrea
   return created;
 }
 
-export interface SendOpts { text: string; model?: string; effort?: string; runtimeMode?: RuntimeMode; interactionMode?: InteractionMode; /** What to do when a run is active: refuse (default), queue after it, or steer it. */ whenRunning?: "refuse" | "queue" | "steer"; /** Start a new provider session without the thread's earlier context (T3's `/clear`, 0.1.9+). */ fresh?: boolean }
+/**
+ * An item's effort / options over the shared flags: same-id options are replaced, and an item's effort (either way of
+ * giving it) replaces the shared one (either way), so `-e high` + item `{"options": {"reasoningEffort": "low"}}` is
+ * not a conflict.
+ */
+export function mergeItemOptions(base: Pick<NewThreadOpts, "effort" | "options">, it: Pick<BatchItem, "effort" | "options">): Pick<NewThreadOpts, "effort" | "options"> {
+  const itemEffort = it.effort !== undefined || hasEffortOption(it.options);
+  const itemIds = new Set((it.options ?? []).map((o) => o.id));
+  const shared = (base.options ?? []).filter((o) => !itemIds.has(o.id) && !(itemEffort && EFFORT_OPTION_IDS.includes(o.id)));
+  const options = [...shared, ...(it.options ?? [])];
+  return { effort: it.effort ?? (itemEffort ? undefined : base.effort), ...(options.length ? { options } : {}) };
+}
 
-/** Model for a follow-up turn: the thread's own, or `model`/`effort` overrides validated against the catalog. */
-export async function resolveTurnModel(ctx: Ctx, t: ShellThread, o: Pick<SendOpts, "model" | "effort">): Promise<ModelSelection | undefined> {
+export interface SendOpts { text: string; model?: string; effort?: string; options?: OptionAssignment[]; runtimeMode?: RuntimeMode; interactionMode?: InteractionMode; /** What to do when a run is active: refuse (default), queue after it, or steer it. */ whenRunning?: "refuse" | "queue" | "steer"; /** Start a new provider session without the thread's earlier context (T3's `/clear`, 0.1.9+). */ fresh?: boolean }
+
+/** Model for a follow-up turn: the thread's own, or `model`/`effort`/`options` overrides validated against the catalog. */
+export async function resolveTurnModel(ctx: Ctx, t: ShellThread, o: Pick<SendOpts, "model" | "effort" | "options">): Promise<ModelSelection | undefined> {
   const current = t.modelSelection as ModelSelection | undefined;
-  if (!o.model && !o.effort) return undefined;
+  if (!hasModelFlags(o)) return undefined;
   // `-e` alone on a thread that never got a model (draft, imported) has nothing to re-apply the effort to: let the
   // caller fall back to the project default instead of resolving "undefined/undefined".
   if (!o.model && !current?.model) return undefined;
   const providers = await fetchProviders(ctx.server, ctx.client.token);
-  const resolved = resolveModel(providers, o.model ?? `${current?.instanceId}/${current?.model}`);
-  const baseEffort = (current?.options ?? []).find((x) => x.id === "effort")?.value;
-  return buildModelSelection(resolved, { effort: o.effort ?? (typeof baseEffort === "string" ? baseEffort : undefined) });
+  return reselectModel(providers, current, o);
 }
 
 /**
@@ -304,9 +322,4 @@ export async function waitForRunStarted(ctx: Ctx, threadId: string, timeoutMs: n
     await new Promise((r) => setTimeout(r, 1000));
   }
   throw new Error("timed out waiting for the run to start; thread created but not snoozed");
-}
-
-export function effortOf(ms?: { options?: Array<{ id: string; value: unknown }> }): string | undefined {
-  const v = ms?.options?.find((o) => o.id === "effort")?.value;
-  return typeof v === "string" ? v : undefined;
 }

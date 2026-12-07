@@ -9,7 +9,8 @@ import { createThread, createThreads, parseBatch, startTurn, matchThread, matchP
 import { parseWhen } from "../time.js";
 import { descendants, familyStatus, isActionableRequest, threadStatus, waitForIdle } from "../wait.js";
 import { MAX_BATCH, MIN_BATCH } from "../guard.js";
-import { intArg } from "../args.js";
+import { collectOption, intArg, OPTION_HELP } from "../args.js";
+import { parseOptionArgs } from "../models.js";
 import { derivePendingApprovals, derivePendingUserInputs, type PendingApproval, type PendingUserInput } from "../pending.js";
 import { CliError } from "../errors.js";
 import { INCOMPATIBLE_EXIT } from "../discover.js";
@@ -194,6 +195,7 @@ export function registerThreads(program: Command) {
     .option("-e, --effort <level>", "reasoning effort (low|medium|high|xhigh|max|…, validated per model)")
     .option("--context-window <size>", "e.g. 200k|1m (validated per model)")
     .option("--fast", "enable fastMode where supported")
+    .option("-O, --option <id=value>", OPTION_HELP, collectOption, [])
     .option("-t, --title <title>", "thread title (default: first line of prompt, ≤80 chars)")
     .option("--env <mode>", "worktree|local (default: server setting defaultThreadEnvMode)")
     .option("--base <branch>", "base branch for the worktree (default: current branch of workspaceRoot)")
@@ -205,11 +207,11 @@ export function registerThreads(program: Command) {
     .option("--timeout <seconds>", "with --wait", intArg, 1800)
     .option("--draft", "create the thread without sending a message (no agent turn starts)", false)
     .option("--snooze <when>", "hide the thread from the sidebar until <when> (ISO, 30m/2h/3d, HH:MM, \"tomorrow 09:00\"). Visibility only: a started turn keeps running.")
-    .option("--batch <file>", `create ${MIN_BATCH}-${MAX_BATCH} threads: JSON array of prompts or {prompt,title?,model?,effort?,branch?} ('-' = stdin). Other flags apply to all. Skips the duplicate check against recent threads, not the rate limit.`)
-    .action(async (promptArg: string | undefined, o: { batch?: string; draft: boolean; snooze?: string; project: string; model?: string; effort?: string; contextWindow?: string; fast?: boolean; title?: string; env?: string; base?: string; branch?: string; runtimeMode?: RuntimeMode; interactionMode?: InteractionMode; stdin: boolean; wait: boolean; timeout: number }) => {
+    .option("--batch <file>", `create ${MIN_BATCH}-${MAX_BATCH} threads: JSON array of prompts or {prompt,title?,model?,effort?,options?,branch?} ('-' = stdin; options = {"id": value}). Other flags apply to all; item values win. Skips the duplicate check against recent threads, not the rate limit.`)
+    .action(async (promptArg: string | undefined, o: { batch?: string; draft: boolean; snooze?: string; project: string; model?: string; effort?: string; contextWindow?: string; fast?: boolean; option: string[]; title?: string; env?: string; base?: string; branch?: string; runtimeMode?: RuntimeMode; interactionMode?: InteractionMode; stdin: boolean; wait: boolean; timeout: number }) => {
       const g = program.opts<GlobalOpts>();
       if (o.draft && o.wait) throw new Error("--draft starts no turn, so there is nothing to --wait for");
-      const shared = { project: o.project, model: o.model, effort: o.effort, contextWindow: o.contextWindow, fast: o.fast, env: o.env, base: o.base, runtimeMode: o.runtimeMode, interactionMode: o.interactionMode, draft: o.draft, snooze: o.snooze };
+      const shared = { project: o.project, model: o.model, effort: o.effort, contextWindow: o.contextWindow, fast: o.fast, options: parseOptionArgs(o.option), env: o.env, base: o.base, runtimeMode: o.runtimeMode, interactionMode: o.interactionMode, draft: o.draft, snooze: o.snooze };
       if (o.batch !== undefined) {
         const clash = [promptArg !== undefined && "a prompt argument", o.stdin && "--stdin", o.title && "-t", o.branch && "--branch", o.wait && "--wait"].filter(Boolean);
         if (clash.length) throw new Error(`--batch cannot be combined with ${clash.join(", ")} (set title/branch per item; wait with \`threads wait <id>\`)`);
@@ -238,6 +240,7 @@ export function registerThreads(program: Command) {
     .description("Send a follow-up message to an existing thread (starts a run). Refused while a run is active unless --queue or --steer.")
     .option("-m, --model <ref>", "override model for this run (sticks to the thread)")
     .option("-e, --effort <level>", "override effort for this run")
+    .option("-O, --option <id=value>", OPTION_HELP, collectOption, [])
     .option("--runtime-mode <mode>", `${RUNTIME_MODES.join("|")} (changes the thread setting)`)
     .option("--interaction-mode <mode>", `${INTERACTION_MODES.join("|")} (changes the thread setting)`)
     .option("--queue", "if a run is active, queue the message to run after it", false)
@@ -246,7 +249,7 @@ export function registerThreads(program: Command) {
     .option("--stdin", STDIN_ALIAS, false)
     .option("--wait", "wait for the run to finish", false)
     .option("--timeout <seconds>", "with --wait", intArg, 1800)
-    .action(async (ref: string, promptArg: string | undefined, o: { model?: string; effort?: string; runtimeMode?: RuntimeMode; interactionMode?: InteractionMode; queue: boolean; steer: boolean; fresh: boolean; stdin: boolean; wait: boolean; timeout: number }) => {
+    .action(async (ref: string, promptArg: string | undefined, o: { model?: string; effort?: string; option: string[]; runtimeMode?: RuntimeMode; interactionMode?: InteractionMode; queue: boolean; steer: boolean; fresh: boolean; stdin: boolean; wait: boolean; timeout: number }) => {
       const g = program.opts<GlobalOpts>();
       if (o.queue && o.steer) throw new CliError("invalid_option", "pass --queue or --steer, not both", { option: "queue" });
       if (o.fresh && o.steer) throw new CliError("invalid_option", "--fresh never steers: pass --queue to run it after the active run", { option: "fresh" });
@@ -254,7 +257,7 @@ export function registerThreads(program: Command) {
       const text = readPrompt(promptArg, o);
       const shell = await withAuthRetry(ctx, g, api.shell);
       const t = matchThread(shell.threads, ref);
-      const res = await startTurn(ctx, g, t, { ...o, text, whenRunning: o.queue ? "queue" : o.steer ? "steer" : "refuse" });
+      const res = await startTurn(ctx, g, t, { ...o, options: parseOptionArgs(o.option), text, whenRunning: o.queue ? "queue" : o.steer ? "steer" : "refuse" });
       if (!o.wait) { emit(ctx.format, { threadId: t.id, sequence: res.sequence, dispatchMode: res.dispatchMode, ...(o.fresh ? { freshContext: true } : {}) }, () => `sent to ${t.id} (seq ${res.sequence}, ${res.dispatchMode}${o.fresh ? ", fresh session" : ""})`); return; }
       const out = await waitForIdle(ctx.server, ctx.client.token, t.id, { timeoutMs: o.timeout * 1000, requireRunStart: true, poll: shellPoller(ctx.client, t.id) });
       emit(ctx.format, { threadId: t.id, sequence: res.sequence, wait: out }, () => `${out.status} (${out.reason})\n\n${out.lastAssistantText ?? ""}`);
